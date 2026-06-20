@@ -1,0 +1,9 @@
+node_modules/
+uploads/
+storage/
+scratch/
+.env
+.env.*
+*.log
+.git/
+.DS_Store
