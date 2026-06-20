@@ -1,0 +1,100 @@
+# ==========================================
+# Dependencias y Paquetes (Node, Python, PHP)
+# ==========================================
+node_modules/
+jspm_packages/
+web_modules/
+.npm/
+.yarn/
+yarn-error.log
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+env/
+
+# PHP / Composer
+vendor/
+.phpunit.result.cache
+
+# ==========================================
+# Variables de entorno (¡NUNCA subir al repo!)
+# ==========================================
+.env
+.env.local
+.env.development
+.env.test
+.env.production
+.env.*.local
+*.env
+
+# ==========================================
+# Compilación y Salida (Build / Dist)
+# ==========================================
+dist/
+build/
+out/
+.next/
+.nuxt/
+
+# ==========================================
+# Logs y Diagnóstico
+# ==========================================
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# ==========================================
+# Archivos del Sistema Operativo
+# ==========================================
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# ==========================================
+# Editores de Código e IDEs
+# ==========================================
+.vscode/
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+
+# ==========================================
+# Almacenamiento, Carga de Archivos y Caché
+# ==========================================
+uploads/
+storage/
+media/
+public/storage/
+.cache/
+.eslintcache
+.prettiercache
+scratch/
+
+# ==========================================
+# Docker, Contenedores y Bases de Datos
+# ==========================================
+.docker/
+# Ignorar datos locales de bases de datos persistidas en carpetas
+postgres-data/
+mysql-data/
+mongo-data/
+*.sqlite
+*.db
