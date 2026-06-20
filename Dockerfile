@@ -1,5 +1,5 @@
 # Etapa 1: imagen base con Node.js LTS
-FROM node:20-slim
+FROM node:22-slim
 
 # Dependencias del sistema para ffmpeg
 RUN apt-get update && apt-get install -y \
