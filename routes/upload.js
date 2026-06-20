@@ -55,14 +55,12 @@ router.post('/', requireAuth, upload.fields([
     const inputPath = videoFile.path;
     const uploadsDir = path.join(__dirname, '../uploads');
     
-    const compressedFilename = `compressed_${videoFile.filename}`;
-    const outputPath = path.join(uploadsDir, compressedFilename);
+    // 1. Extraer duración real del vídeo original usando ffprobe
+    console.log(`⏱️ [Upload] Extracting real video duration...`);
+    const durationSec = await ffmpegService.getVideoDuration(inputPath);
+    console.log(`✅ [Upload] Real video duration: ${durationSec} seconds`);
 
-    // 1. Comprimir con FFmpeg usando el perfil dinámico de la categoría
-    console.log(`🎬 [Upload] Starting video compression for categories: ${category}`);
-    await ffmpegService.processVideo(inputPath, outputPath, category);
-
-    // 2. Procesar miniatura (thumbnail) del vídeo comprimido
+    // 2. Procesar miniatura (thumbnail) del vídeo original
     console.log(`📸 [Upload] Processing thumbnail...`);
     let thumbnailKey = null;
 
@@ -78,7 +76,7 @@ router.post('/', requireAuth, upload.fields([
       // Generar miniatura automáticamente con FFmpeg
       const thumbnailFilename = `thumb_${uuidv4()}.jpg`;
       try {
-        await ffmpegService.extractThumbnail(outputPath, uploadsDir, thumbnailFilename);
+        await ffmpegService.extractThumbnail(inputPath, uploadsDir, thumbnailFilename);
         thumbnailKey = thumbnailFilename;
         console.log(`✅ [Upload] Automatic thumbnail successfully extracted: ${thumbnailFilename}`);
       } catch (thumbError) {
@@ -86,18 +84,93 @@ router.post('/', requireAuth, upload.fields([
       }
     }
 
-    // 3. Extraer duración real del vídeo comprimido usando ffprobe
-    console.log(`⏱️ [Upload] Extracting real video duration...`);
-    const durationSec = await ffmpegService.getVideoDuration(outputPath);
-    console.log(`✅ [Upload] Real video duration: ${durationSec} seconds`);
+    // 3. Determinar si se debe dividir el archivo por límites de tamaño o duración
+    const SPLIT_THRESHOLD_BYTES = 1000 * 1024 * 1024; // 1 GB
+    const SPLIT_THRESHOLD_SECONDS = 40 * 60; // 40 minutos
+    const PART_DURATION_SECONDS = 30 * 60; // 30 minutos por parte
 
-    // 4. Subir el archivo comprimido a Telegram (o guardarlo en local/cold storage en modo desarrollo)
-    console.log(`☁️ [Upload] Transferring video to Telegram cold storage...`);
-    const { file_id, message_id } = await uploadToTelegram(outputPath, `${title.replace(/[^a-zA-Z0-9]/g, '_')}.mp4`);
+    const shouldSplit = videoFile.size > SPLIT_THRESHOLD_BYTES || durationSec > SPLIT_THRESHOLD_SECONDS;
     
-    // Calcular tamaño final del archivo comprimido
-    const stat = fs.statSync(outputPath);
-    const sizeMb = Math.round(stat.size / (1024 * 1024)) || 1;
+    let mainFileId = null;
+    let mainMessageId = null;
+    let totalSizeMb = Math.round(videoFile.size / (1024 * 1024)) || 1;
+    const partsInfo = [];
+
+    if (shouldSplit) {
+      console.log(`✂️ [Upload] Video exceeds limit (Size: ${totalSizeMb}MB, Duration: ${durationSec}s). Slicing into parts...`);
+      const numParts = Math.ceil(durationSec / PART_DURATION_SECONDS);
+
+      for (let i = 0; i < numParts; i++) {
+        const startTime = i * PART_DURATION_SECONDS;
+        const partDuration = (i === numParts - 1) ? (durationSec - startTime) : PART_DURATION_SECONDS;
+        
+        const partFilename = `part_${i}_${videoFile.filename}`;
+        const partPath = path.join(uploadsDir, partFilename);
+
+        console.log(`🎬 [Upload] Slicing part ${i + 1}/${numParts} (Start: ${startTime}s, Duration: ${partDuration}s)...`);
+        await ffmpegService.sliceVideo(inputPath, partPath, startTime, partDuration);
+
+        const partSizeMb = Math.round(fs.statSync(partPath).size / (1024 * 1024)) || 1;
+        console.log(`☁️ [Upload] Uploading part ${i + 1}/${numParts} to Telegram...`);
+        
+        const uploadName = `${title.replace(/[^a-zA-Z0-9]/g, '_')}_Part${i + 1}.mp4`;
+        const { file_id, message_id } = await uploadToTelegram(partPath, uploadName);
+
+        partsInfo.push({
+          part_number: i + 1,
+          telegram_file_id: file_id,
+          telegram_message_id: message_id,
+          duration_sec: partDuration,
+          size_mb: partSizeMb
+        });
+
+        // El primer fragmento sirve como principal
+        if (i === 0) {
+          mainFileId = file_id;
+          mainMessageId = message_id;
+        }
+
+        // Eliminar fragmento temporal
+        try {
+          if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+        } catch (err) {
+          console.error(`⚠️ [Upload] Error deleting temp part file ${partPath}:`, err);
+        }
+      }
+    } else {
+      // Vídeo pequeño: remuxeo instantáneo con faststart (c:v copy) para streaming inmediato en web
+      const faststartFilename = `streamable_${videoFile.filename}`;
+      const faststartPath = path.join(uploadsDir, faststartFilename);
+
+      console.log(`🎬 [Upload] Remuxing video for faststart streaming...`);
+      await new Promise((resolve, reject) => {
+        const ffmpeg = require('fluent-ffmpeg');
+        ffmpeg(inputPath)
+          .outputOptions([
+            '-c copy',
+            '-movflags +faststart'
+          ])
+          .save(faststartPath)
+          .on('end', () => resolve(faststartPath))
+          .on('error', (err) => reject(err));
+      }).catch(err => {
+        console.error('⚠️ [Upload] Faststart remuxing failed, using original file instead.', err.message);
+        fs.copyFileSync(inputPath, faststartPath);
+      });
+
+      const stat = fs.statSync(faststartPath);
+      totalSizeMb = Math.round(stat.size / (1024 * 1024)) || 1;
+
+      console.log(`☁️ [Upload] Transferring video to Telegram...`);
+      const { file_id, message_id } = await uploadToTelegram(faststartPath, `${title.replace(/[^a-zA-Z0-9]/g, '_')}.mp4`);
+      
+      mainFileId = file_id;
+      mainMessageId = message_id;
+
+      try {
+        if (fs.existsSync(faststartPath)) fs.unlinkSync(faststartPath);
+      } catch (_) {}
+    }
 
     const privacy = req.body.privacy || 'public';
 
@@ -125,15 +198,41 @@ router.post('/', requireAuth, upload.fields([
         author, 
         category, 
         privacy, 
-        file_id, 
-        message_id, 
+        mainFileId, 
+        mainMessageId, 
         thumbnailKey, 
-        sizeMb, 
+        totalSizeMb, 
         ownerId,
         durationSec
       ]
     );
     const newVideoId = rows[0].id;
+
+    // Guardar las partes en la tabla video_parts si se dividió
+    if (shouldSplit && partsInfo.length > 0) {
+      console.log(`💾 [Upload] Storing ${partsInfo.length} video parts...`);
+      for (const part of partsInfo) {
+        await db.query(
+          `INSERT INTO video_parts (
+            video_id, 
+            part_number, 
+            telegram_file_id, 
+            telegram_message_id, 
+            duration_sec, 
+            size_mb
+          ) 
+          VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            newVideoId,
+            part.part_number,
+            part.telegram_file_id,
+            part.telegram_message_id,
+            part.duration_sec,
+            part.size_mb
+          ]
+        );
+      }
+    }
 
     // 6. Inicializar el estado en el registro de caché
     await db.query(
@@ -144,7 +243,6 @@ router.post('/', requireAuth, upload.fields([
     // 7. Limpieza de archivos temporales de vídeo locales en el servidor
     try {
       if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-      if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
       console.log('🧹 [Upload] Temporary upload files cleaned up successfully.');
     } catch (cleanupErr) {
       console.error('⚠️ [Upload] Error cleaning up temporary files:', cleanupErr);

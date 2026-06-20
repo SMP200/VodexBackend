@@ -113,9 +113,33 @@ function extractThumbnail(inputPath, outputDir, filename) {
   });
 }
 
+/**
+ * Corta un fragmento de vídeo por tiempo sin recodificar (instantáneo con -c copy)
+ */
+function sliceVideo(inputPath, outputPath, startTime, durationSec) {
+  return new Promise((resolve, reject) => {
+    ffmpeg(inputPath)
+      .seekInput(startTime)
+      .duration(durationSec)
+      .outputOptions([
+        '-c copy',
+        '-avoid_negative_ts make_zero'
+      ])
+      .save(outputPath)
+      .on('end', () => {
+        resolve(outputPath);
+      })
+      .on('error', (err) => {
+        console.error('Error FFmpeg slicing:', err);
+        reject(err);
+      });
+  });
+}
+
 module.exports = {
   processVideo,
   extractThumbnail,
   getVideoDuration,
-  getOptimalProfile
+  getOptimalProfile,
+  sliceVideo
 };

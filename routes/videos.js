@@ -194,11 +194,22 @@ router.get('/:id', optionalAuth, async (req, res) => {
       );
     }
 
-    if (!result.rows[0]) {
+    const videoData = result.rows[0];
+    if (!videoData) {
       return res.status(404).json({ error: 'Video not found' });
     }
 
-    res.json(result.rows[0]);
+    // Obtener las partes del vídeo (si las hay)
+    const partsResult = await db.query(
+      `SELECT id, part_number, duration_sec, size_mb 
+       FROM video_parts 
+       WHERE video_id = $1 
+       ORDER BY part_number ASC`,
+      [videoId]
+    );
+    videoData.parts = partsResult.rows;
+
+    res.json(videoData);
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Internal server error' });
@@ -214,11 +225,26 @@ router.get('/:id', optionalAuth, async (req, res) => {
 router.get('/:id/play', async (req, res) => {
   try {
     const videoId = req.params.id;
+    const partNumber = req.query.part ? parseInt(req.query.part, 10) : null;
     
-    // Por petición del usuario, deshabilitamos temporalmente el sistema de Hot Cache
-    // y hacemos que siempre se haga streaming directo desde Telegram (MTProto proxy).
-    
-    return res.json({ type: 'proxy', source: 'telegram', url: `/api/videos/${videoId}/stream` });
+    const streamUrl = partNumber
+      ? `/api/videos/${videoId}/stream?part=${partNumber}`
+      : `/api/videos/${videoId}/stream`;
+
+    const partsResult = await db.query(
+      `SELECT part_number, duration_sec, size_mb 
+       FROM video_parts 
+       WHERE video_id = $1 
+       ORDER BY part_number ASC`,
+      [videoId]
+    );
+
+    return res.json({ 
+      type: 'proxy', 
+      source: 'telegram', 
+      url: streamUrl,
+      parts: partsResult.rows
+    });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Internal server error' });
@@ -232,18 +258,32 @@ router.get('/:id/play', async (req, res) => {
 router.get('/:id/stream', async (req, res) => {
   try {
     const videoId = req.params.id;
+    const partNumber = req.query.part ? parseInt(req.query.part, 10) : null;
     
-    // Obtener telegram_file_id de la DB
-    const { rows } = await db.query(
-      'SELECT telegram_file_id FROM videos WHERE id = $1', [videoId]
-    );
-    const video = rows[0];
- 
-    if (!video || !video.telegram_file_id) {
-      return res.status(404).json({ error: 'Video not found' });
+    let fileId = null;
+
+    if (partNumber) {
+      const partRes = await db.query(
+        'SELECT telegram_file_id FROM video_parts WHERE video_id = $1 AND part_number = $2',
+        [videoId, partNumber]
+      );
+      if (partRes.rows[0]) {
+        fileId = partRes.rows[0].telegram_file_id;
+      }
     }
- 
-    const fileId = video.telegram_file_id;
+
+    if (!fileId) {
+      // Fallback a telegram_file_id de la tabla videos (para vídeos no divididos o si no se especificó parte)
+      const { rows } = await db.query(
+        'SELECT telegram_file_id FROM videos WHERE id = $1', [videoId]
+      );
+      const video = rows[0];
+      if (!video || !video.telegram_file_id) {
+        return res.status(404).json({ error: 'Video not found' });
+      }
+      fileId = video.telegram_file_id;
+    }
+
     const { getTelegramFileStream } = require('../services/telegram');
     const streamInfo = await getTelegramFileStream(fileId);
 
