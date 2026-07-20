@@ -24,9 +24,15 @@ const storage = multer.diskStorage({
 });
 const upload = multer({ storage: storage });
 
+// Límite de Telegram: 2GB por archivo
+const TELEGRAM_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+// Tamaño máximo por parte al dividir (dejamos margen de seguridad)
+const MAX_PART_BYTES = 1.9 * 1024 * 1024 * 1024; // 1.9 GB
+
 /**
  * POST /api/upload
- * Recibe archivo, comprime con FFmpeg, extrae miniatura, sube a Telegram y guarda en base de datos.
+ * Recibe archivo, extrae miniatura, sube a Telegram SIN comprimir y guarda en base de datos.
+ * Si el archivo pesa >= 2GB, lo divide en partes con -c copy (0% CPU).
  * Requiere autenticación JWT de Supabase.
  */
 router.post('/', requireAuth, upload.fields([
@@ -55,12 +61,12 @@ router.post('/', requireAuth, upload.fields([
     const inputPath = videoFile.path;
     const uploadsDir = path.join(__dirname, '../uploads');
     
-    // 1. Extraer duración real del vídeo original usando ffprobe
+    // 1. Extraer duración real del vídeo original usando ffprobe (CPU mínima)
     console.log(`⏱️ [Upload] Extracting real video duration...`);
     const durationSec = await ffmpegService.getVideoDuration(inputPath);
     console.log(`✅ [Upload] Real video duration: ${durationSec} seconds`);
 
-    // 2. Procesar miniatura (thumbnail) del vídeo original
+    // 2. Procesar miniatura (thumbnail) del vídeo original (CPU mínima: 1 solo frame)
     console.log(`📸 [Upload] Processing thumbnail...`);
     let thumbnailKey = null;
 
@@ -73,7 +79,7 @@ router.post('/', requireAuth, upload.fields([
       thumbnailKey = thumbnailFilename;
       console.log(`✅ [Upload] Custom thumbnail successfully saved: ${thumbnailFilename}`);
     } else {
-      // Generar miniatura automáticamente con FFmpeg
+      // Generar miniatura automáticamente con FFmpeg (solo 1 frame, CPU insignificante)
       const thumbnailFilename = `thumb_${uuidv4()}.jpg`;
       try {
         await ffmpegService.extractThumbnail(inputPath, uploadsDir, thumbnailFilename);
@@ -84,12 +90,8 @@ router.post('/', requireAuth, upload.fields([
       }
     }
 
-    // 3. Determinar si se debe dividir el archivo por límites de tamaño o duración
-    const SPLIT_THRESHOLD_BYTES = 1000 * 1024 * 1024; // 1 GB
-    const SPLIT_THRESHOLD_SECONDS = 40 * 60; // 40 minutos
-    const PART_DURATION_SECONDS = 30 * 60; // 30 minutos por parte
-
-    const shouldSplit = videoFile.size > SPLIT_THRESHOLD_BYTES || durationSec > SPLIT_THRESHOLD_SECONDS;
+    // 3. Determinar si se debe dividir el archivo por límite de tamaño de Telegram (2GB)
+    const shouldSplit = videoFile.size >= TELEGRAM_MAX_BYTES;
     
     let mainFileId = null;
     let mainMessageId = null;
@@ -97,31 +99,24 @@ router.post('/', requireAuth, upload.fields([
     const partsInfo = [];
 
     if (shouldSplit) {
-      console.log(`✂️ [Upload] Video exceeds limit (Size: ${totalSizeMb}MB, Duration: ${durationSec}s). Slicing into parts...`);
-      const numParts = Math.ceil(durationSec / PART_DURATION_SECONDS);
+      // === VIDEO GRANDE (>= 2GB): Dividir con -c copy (0% CPU) y subir por partes ===
+      console.log(`✂️ [Upload] Video exceeds 2GB (${totalSizeMb}MB). Splitting with -c copy (zero CPU)...`);
+      
+      const parts = await ffmpegService.splitBySize(inputPath, uploadsDir, MAX_PART_BYTES);
 
-      for (let i = 0; i < numParts; i++) {
-        const startTime = i * PART_DURATION_SECONDS;
-        const partDuration = (i === numParts - 1) ? (durationSec - startTime) : PART_DURATION_SECONDS;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        console.log(`☁️ [Upload] Uploading part ${part.partNumber}/${parts.length} to Telegram (${part.sizeMb}MB)...`);
         
-        const partFilename = `part_${i}_${videoFile.filename}`;
-        const partPath = path.join(uploadsDir, partFilename);
-
-        console.log(`🎬 [Upload] Slicing part ${i + 1}/${numParts} (Start: ${startTime}s, Duration: ${partDuration}s)...`);
-        await ffmpegService.sliceVideo(inputPath, partPath, startTime, partDuration);
-
-        const partSizeMb = Math.round(fs.statSync(partPath).size / (1024 * 1024)) || 1;
-        console.log(`☁️ [Upload] Uploading part ${i + 1}/${numParts} to Telegram...`);
-        
-        const uploadName = `${title.replace(/[^a-zA-Z0-9]/g, '_')}_Part${i + 1}.mp4`;
-        const { file_id, message_id } = await uploadToTelegram(partPath, uploadName);
+        const uploadName = `${title.replace(/[^a-zA-Z0-9]/g, '_')}_Part${part.partNumber}.mp4`;
+        const { file_id, message_id } = await uploadToTelegram(part.path, uploadName);
 
         partsInfo.push({
-          part_number: i + 1,
+          part_number: part.partNumber,
           telegram_file_id: file_id,
           telegram_message_id: message_id,
-          duration_sec: partDuration,
-          size_mb: partSizeMb
+          duration_sec: part.durationSec,
+          size_mb: part.sizeMb
         });
 
         // El primer fragmento sirve como principal
@@ -132,49 +127,25 @@ router.post('/', requireAuth, upload.fields([
 
         // Eliminar fragmento temporal
         try {
-          if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+          if (fs.existsSync(part.path)) fs.unlinkSync(part.path);
         } catch (err) {
-          console.error(`⚠️ [Upload] Error deleting temp part file ${partPath}:`, err);
+          console.error(`⚠️ [Upload] Error deleting temp part file ${part.path}:`, err);
         }
       }
     } else {
-      // Vídeo pequeño: remuxeo instantáneo con faststart (c:v copy) para streaming inmediato en web
-      const faststartFilename = `streamable_${videoFile.filename}`;
-      const faststartPath = path.join(uploadsDir, faststartFilename);
-
-      console.log(`🎬 [Upload] Remuxing video for faststart streaming...`);
-      await new Promise((resolve, reject) => {
-        const ffmpeg = require('fluent-ffmpeg');
-        ffmpeg(inputPath)
-          .outputOptions([
-            '-c copy',
-            '-movflags +faststart'
-          ])
-          .save(faststartPath)
-          .on('end', () => resolve(faststartPath))
-          .on('error', (err) => reject(err));
-      }).catch(err => {
-        console.error('⚠️ [Upload] Faststart remuxing failed, using original file instead.', err.message);
-        fs.copyFileSync(inputPath, faststartPath);
-      });
-
-      const stat = fs.statSync(faststartPath);
-      totalSizeMb = Math.round(stat.size / (1024 * 1024)) || 1;
-
-      console.log(`☁️ [Upload] Transferring video to Telegram...`);
-      const { file_id, message_id } = await uploadToTelegram(faststartPath, `${title.replace(/[^a-zA-Z0-9]/g, '_')}.mp4`);
+      // === VIDEO PEQUEÑO (< 2GB): Subir directo a Telegram SIN procesamiento ===
+      console.log(`☁️ [Upload] Video is under 2GB (${totalSizeMb}MB). Uploading directly to Telegram (no processing)...`);
+      
+      const uploadName = `${title.replace(/[^a-zA-Z0-9]/g, '_')}.mp4`;
+      const { file_id, message_id } = await uploadToTelegram(inputPath, uploadName);
       
       mainFileId = file_id;
       mainMessageId = message_id;
-
-      try {
-        if (fs.existsSync(faststartPath)) fs.unlinkSync(faststartPath);
-      } catch (_) {}
     }
 
     const privacy = req.body.privacy || 'public';
 
-    // 5. Guardar metadatos en la base de datos de Supabase
+    // 4. Guardar metadatos en la base de datos de Supabase
     console.log(`💾 [Upload] Registering metadata in database...`);
     const { rows } = await db.query(
       `INSERT INTO videos (
@@ -234,13 +205,13 @@ router.post('/', requireAuth, upload.fields([
       }
     }
 
-    // 6. Inicializar el estado en el registro de caché
+    // 5. Inicializar el estado en el registro de caché
     await db.query(
       `INSERT INTO video_cache (video_id, cache_status) VALUES ($1, $2)`,
       [newVideoId, 'not_cached']
     );
 
-    // 7. Limpieza de archivos temporales de vídeo locales en el servidor
+    // 6. Limpieza de archivos temporales de vídeo locales en el servidor
     try {
       if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
       console.log('🧹 [Upload] Temporary upload files cleaned up successfully.');
