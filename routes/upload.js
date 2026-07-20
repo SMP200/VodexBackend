@@ -29,49 +29,35 @@ const TELEGRAM_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 // Tamaño máximo por parte al dividir (dejamos margen de seguridad)
 const MAX_PART_BYTES = 1.9 * 1024 * 1024 * 1024; // 1.9 GB
 
-/**
- * POST /api/upload
- * Recibe archivo, extrae miniatura, sube a Telegram SIN comprimir y guarda en base de datos.
- * Si el archivo pesa >= 2GB, lo divide en partes con -c copy (0% CPU).
- * Requiere autenticación JWT de Supabase.
- */
-router.post('/', requireAuth, upload.fields([
-  { name: 'video', maxCount: 1 },
-  { name: 'thumbnail', maxCount: 1 }
-]), async (req, res) => {
+async function processVideoInBackground(reqFiles, reqBody, reqUser) {
   try {
-    const videoFile = req.files?.['video']?.[0];
-    const customThumbFile = req.files?.['thumbnail']?.[0];
+    const videoFile = reqFiles?.['video']?.[0];
+    const customThumbFile = reqFiles?.['thumbnail']?.[0];
 
-    if (!videoFile) {
-      return res.status(400).json({ error: 'No video file provided' });
-    }
-
-    const category = req.body.category || 'other';
-    const title = req.body.title || 'Untitled';
-    const description = req.body.description || '';
+    const category = reqBody.category || 'other';
+    const title = reqBody.title || 'Untitled';
+    const description = reqBody.description || '';
     
     // Obtener información del usuario autenticado y autor personalizado
-    const ownerId = req.user.id;
-    const author = req.body.author || req.user.user_metadata?.username
-      || req.user.user_metadata?.full_name
-      || req.user.email?.split('@')[0]
+    const ownerId = reqUser.id;
+    const author = reqBody.author || reqUser.user_metadata?.username
+      || reqUser.user_metadata?.full_name
+      || reqUser.email?.split('@')[0]
       || 'Creador';
 
     const inputPath = videoFile.path;
     const uploadsDir = path.join(__dirname, '../uploads');
     
-    // 1. Extraer duración real del vídeo original usando ffprobe (CPU mínima)
+    // 1. Extraer duración real del vídeo original usando ffprobe
     console.log(`⏱️ [Upload] Extracting real video duration...`);
     const durationSec = await ffmpegService.getVideoDuration(inputPath);
     console.log(`✅ [Upload] Real video duration: ${durationSec} seconds`);
 
-    // 2. Procesar miniatura (thumbnail) del vídeo original (CPU mínima: 1 solo frame)
+    // 2. Procesar miniatura
     console.log(`📸 [Upload] Processing thumbnail...`);
     let thumbnailKey = null;
 
     if (customThumbFile) {
-      // Usar miniatura personalizada subida por el usuario
       const ext = path.extname(customThumbFile.originalname) || '.jpg';
       const thumbnailFilename = `thumb_${uuidv4()}${ext}`;
       const destPath = path.join(uploadsDir, thumbnailFilename);
@@ -79,7 +65,6 @@ router.post('/', requireAuth, upload.fields([
       thumbnailKey = thumbnailFilename;
       console.log(`✅ [Upload] Custom thumbnail successfully saved: ${thumbnailFilename}`);
     } else {
-      // Generar miniatura automáticamente con FFmpeg (solo 1 frame, CPU insignificante)
       const thumbnailFilename = `thumb_${uuidv4()}.jpg`;
       try {
         await ffmpegService.extractThumbnail(inputPath, uploadsDir, thumbnailFilename);
@@ -90,7 +75,7 @@ router.post('/', requireAuth, upload.fields([
       }
     }
 
-    // 3. Determinar si se debe dividir el archivo por límite de tamaño de Telegram (2GB)
+    // 3. Determinar división
     const shouldSplit = videoFile.size >= TELEGRAM_MAX_BYTES;
     
     let mainFileId = null;
@@ -99,7 +84,6 @@ router.post('/', requireAuth, upload.fields([
     const partsInfo = [];
 
     if (shouldSplit) {
-      // === VIDEO GRANDE (>= 2GB): Dividir con -c copy (0% CPU) y subir por partes ===
       console.log(`✂️ [Upload] Video exceeds 2GB (${totalSizeMb}MB). Splitting with -c copy (zero CPU)...`);
       
       const parts = await ffmpegService.splitBySize(inputPath, uploadsDir, MAX_PART_BYTES);
@@ -119,13 +103,11 @@ router.post('/', requireAuth, upload.fields([
           size_mb: part.sizeMb
         });
 
-        // El primer fragmento sirve como principal
         if (i === 0) {
           mainFileId = file_id;
           mainMessageId = message_id;
         }
 
-        // Eliminar fragmento temporal
         try {
           if (fs.existsSync(part.path)) fs.unlinkSync(part.path);
         } catch (err) {
@@ -133,7 +115,6 @@ router.post('/', requireAuth, upload.fields([
         }
       }
     } else {
-      // === VIDEO PEQUEÑO (< 2GB): Subir directo a Telegram SIN procesamiento ===
       console.log(`☁️ [Upload] Video is under 2GB (${totalSizeMb}MB). Uploading directly to Telegram (no processing)...`);
       
       const uploadName = `${title.replace(/[^a-zA-Z0-9]/g, '_')}.mp4`;
@@ -143,9 +124,9 @@ router.post('/', requireAuth, upload.fields([
       mainMessageId = message_id;
     }
 
-    const privacy = req.body.privacy || 'public';
+    const privacy = reqBody.privacy || 'public';
 
-    // 4. Guardar metadatos en la base de datos de Supabase
+    // 4. Guardar metadatos
     console.log(`💾 [Upload] Registering metadata in database...`);
     const { rows } = await db.query(
       `INSERT INTO videos (
@@ -179,7 +160,6 @@ router.post('/', requireAuth, upload.fields([
     );
     const newVideoId = rows[0].id;
 
-    // Guardar las partes en la tabla video_parts si se dividió
     if (shouldSplit && partsInfo.length > 0) {
       console.log(`💾 [Upload] Storing ${partsInfo.length} video parts...`);
       for (const part of partsInfo) {
@@ -205,13 +185,12 @@ router.post('/', requireAuth, upload.fields([
       }
     }
 
-    // 5. Inicializar el estado en el registro de caché
     await db.query(
       `INSERT INTO video_cache (video_id, cache_status) VALUES ($1, $2)`,
       [newVideoId, 'not_cached']
     );
 
-    // 6. Limpieza de archivos temporales de vídeo locales en el servidor
+    // Limpieza
     try {
       if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
       console.log('🧹 [Upload] Temporary upload files cleaned up successfully.');
@@ -219,25 +198,44 @@ router.post('/', requireAuth, upload.fields([
       console.error('⚠️ [Upload] Error cleaning up temporary files:', cleanupErr);
     }
 
-    console.log(`✨ [Upload] Video successfully published! ID: ${newVideoId}`);
-    res.json({ 
-      message: 'Upload and publication successful!', 
-      videoId: newVideoId 
-    });
+    console.log(`✨ [Upload] Video successfully published in background! ID: ${newVideoId}`);
 
   } catch (error) {
-    console.error('❌ [Upload] Critical error in upload process:', error);
+    console.error('❌ [Upload] Critical error in background upload process:', error);
     
-    // Asegurar limpieza en caso de error
+    // Asegurar limpieza
     try {
-      const vFile = req.files?.['video']?.[0];
+      const vFile = reqFiles?.['video']?.[0];
       if (vFile && fs.existsSync(vFile.path)) fs.unlinkSync(vFile.path);
-      const tFile = req.files?.['thumbnail']?.[0];
+      const tFile = reqFiles?.['thumbnail']?.[0];
       if (tFile && fs.existsSync(tFile.path)) fs.unlinkSync(tFile.path);
     } catch (_) {}
-
-    res.status(500).json({ error: 'Internal server error during video upload and processing' });
   }
+}
+
+/**
+ * POST /api/upload
+ * Recibe archivo, extrae miniatura, sube a Telegram y guarda en base de datos.
+ * AHORA EN SEGUNDO PLANO (Fire and Forget).
+ */
+router.post('/', requireAuth, upload.fields([
+  { name: 'video', maxCount: 1 },
+  { name: 'thumbnail', maxCount: 1 }
+]), (req, res) => {
+  const videoFile = req.files?.['video']?.[0];
+
+  if (!videoFile) {
+    return res.status(400).json({ error: 'No video file provided' });
+  }
+
+  // Responder Inmediatamente
+  res.status(202).json({ 
+    message: 'Video upload started in background. You can leave this page.', 
+    videoId: 'processing' // Para que el frontend no rompa si espera un ID
+  });
+
+  // Lanzar el proceso asíncrono sin bloquear
+  processVideoInBackground(req.files, req.body, req.user);
 });
 
 module.exports = router;
