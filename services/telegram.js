@@ -89,7 +89,7 @@ async function uploadToTelegram(filePath, filename) {
     const result = await client.sendFile(CHAT_ID, {
       file: toUpload,
       caption: filename,
-      workers: 4, // 4 workers para acelerar la subida
+      workers: 1, // 1 worker para evitar errores de FILE_PARTS_INVALID en GramJS
     });
 
     console.log(`✅ [MTProto] Subida completada. Message ID: ${result.id}`);
