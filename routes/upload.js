@@ -26,72 +26,26 @@ const upload = multer({ storage: storage });
 
 // Límite de Telegram: 2GB por archivo
 const TELEGRAM_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
-// Tamaño máximo por parte al dividir (dejamos margen de seguridad)
 const MAX_PART_BYTES = 1.9 * 1024 * 1024 * 1024; // 1.9 GB
 
-async function processVideoInBackground(reqFiles, reqBody, reqUser) {
+async function processVideoInBackground(videoId, videoFile, title, privacy) {
   try {
-    const videoFile = reqFiles?.['video']?.[0];
-    const customThumbFile = reqFiles?.['thumbnail']?.[0];
-
-    const category = reqBody.category || 'other';
-    const title = reqBody.title || 'Untitled';
-    const description = reqBody.description || '';
-    
-    // Obtener información del usuario autenticado y autor personalizado
-    const ownerId = reqUser.id;
-    const author = reqBody.author || reqUser.user_metadata?.username
-      || reqUser.user_metadata?.full_name
-      || reqUser.email?.split('@')[0]
-      || 'Creador';
-
     const inputPath = videoFile.path;
     const uploadsDir = path.join(__dirname, '../uploads');
-    
-    // 1. Extraer duración real del vídeo original usando ffprobe
-    console.log(`⏱️ [Upload] Extracting real video duration...`);
-    const durationSec = await ffmpegService.getVideoDuration(inputPath);
-    console.log(`✅ [Upload] Real video duration: ${durationSec} seconds`);
-
-    // 2. Procesar miniatura
-    console.log(`📸 [Upload] Processing thumbnail...`);
-    let thumbnailKey = null;
-
-    if (customThumbFile) {
-      const ext = path.extname(customThumbFile.originalname) || '.jpg';
-      const thumbnailFilename = `thumb_${uuidv4()}${ext}`;
-      const destPath = path.join(uploadsDir, thumbnailFilename);
-      fs.renameSync(customThumbFile.path, destPath);
-      thumbnailKey = thumbnailFilename;
-      console.log(`✅ [Upload] Custom thumbnail successfully saved: ${thumbnailFilename}`);
-    } else {
-      const thumbnailFilename = `thumb_${uuidv4()}.jpg`;
-      try {
-        await ffmpegService.extractThumbnail(inputPath, uploadsDir, thumbnailFilename);
-        thumbnailKey = thumbnailFilename;
-        console.log(`✅ [Upload] Automatic thumbnail successfully extracted: ${thumbnailFilename}`);
-      } catch (thumbError) {
-        console.error('⚠️ [Upload] Non-blocking error extracting thumbnail:', thumbError.message);
-      }
-    }
-
-    // 3. Determinar división
     const shouldSplit = videoFile.size >= TELEGRAM_MAX_BYTES;
+    const totalSizeMb = Math.round(videoFile.size / (1024 * 1024)) || 1;
     
     let mainFileId = null;
     let mainMessageId = null;
-    let totalSizeMb = Math.round(videoFile.size / (1024 * 1024)) || 1;
     const partsInfo = [];
 
     if (shouldSplit) {
-      console.log(`✂️ [Upload] Video exceeds 2GB (${totalSizeMb}MB). Splitting with -c copy (zero CPU)...`);
-      
+      console.log(`✂️ [Upload BG] Video exceeds 2GB (${totalSizeMb}MB). Splitting with -c copy...`);
       const parts = await ffmpegService.splitBySize(inputPath, uploadsDir, MAX_PART_BYTES);
 
       for (let i = 0; i < parts.length; i++) {
         const part = parts[i];
-        console.log(`☁️ [Upload] Uploading part ${part.partNumber}/${parts.length} to Telegram (${part.sizeMb}MB)...`);
-        
+        console.log(`☁️ [Upload BG] Uploading part ${part.partNumber}/${parts.length} to Telegram...`);
         const uploadName = `${title.replace(/[^a-zA-Z0-9]/g, '_')}_Part${part.partNumber}.mp4`;
         const { file_id, message_id } = await uploadToTelegram(part.path, uploadName);
 
@@ -111,131 +65,152 @@ async function processVideoInBackground(reqFiles, reqBody, reqUser) {
         try {
           if (fs.existsSync(part.path)) fs.unlinkSync(part.path);
         } catch (err) {
-          console.error(`⚠️ [Upload] Error deleting temp part file ${part.path}:`, err);
+          console.error(`⚠️ [Upload BG] Error deleting temp part file ${part.path}:`, err);
         }
       }
     } else {
-      console.log(`☁️ [Upload] Video is under 2GB (${totalSizeMb}MB). Uploading directly to Telegram (no processing)...`);
-      
+      console.log(`☁️ [Upload BG] Video is under 2GB. Uploading directly to Telegram...`);
       const uploadName = `${title.replace(/[^a-zA-Z0-9]/g, '_')}.mp4`;
       const { file_id, message_id } = await uploadToTelegram(inputPath, uploadName);
-      
       mainFileId = file_id;
       mainMessageId = message_id;
     }
 
-    const privacy = reqBody.privacy || 'public';
-
-    // 4. Guardar metadatos
-    console.log(`💾 [Upload] Registering metadata in database...`);
-    const { rows } = await db.query(
-      `INSERT INTO videos (
-        title, 
-        description, 
-        author, 
-        category_type, 
-        privacy, 
-        telegram_file_id, 
-        telegram_message_id, 
-        thumbnail_key, 
-        size_mb, 
-        owner_id,
-        duration_sec
-      ) 
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) 
-      RETURNING id`,
-      [
-        title, 
-        description, 
-        author, 
-        category, 
-        privacy, 
-        mainFileId, 
-        mainMessageId, 
-        thumbnailKey, 
-        totalSizeMb, 
-        ownerId,
-        durationSec
-      ]
+    console.log(`💾 [Upload BG] Updating video status to READY...`);
+    await db.query(
+      `UPDATE videos 
+       SET telegram_file_id = $1, telegram_message_id = $2 
+       WHERE id = $3`,
+      [mainFileId, mainMessageId, videoId]
     );
-    const newVideoId = rows[0].id;
 
     if (shouldSplit && partsInfo.length > 0) {
-      console.log(`💾 [Upload] Storing ${partsInfo.length} video parts...`);
       for (const part of partsInfo) {
         await db.query(
           `INSERT INTO video_parts (
-            video_id, 
-            part_number, 
-            telegram_file_id, 
-            telegram_message_id, 
-            duration_sec, 
-            size_mb
-          ) 
-          VALUES ($1, $2, $3, $4, $5, $6)`,
-          [
-            newVideoId,
-            part.part_number,
-            part.telegram_file_id,
-            part.telegram_message_id,
-            part.duration_sec,
-            part.size_mb
-          ]
+            video_id, part_number, telegram_file_id, telegram_message_id, duration_sec, size_mb
+          ) VALUES ($1, $2, $3, $4, $5, $6)`,
+          [videoId, part.part_number, part.telegram_file_id, part.telegram_message_id, part.duration_sec, part.size_mb]
         );
       }
     }
 
     await db.query(
       `INSERT INTO video_cache (video_id, cache_status) VALUES ($1, $2)`,
-      [newVideoId, 'not_cached']
+      [videoId, 'not_cached']
     );
 
-    // Limpieza
     try {
       if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-      console.log('🧹 [Upload] Temporary upload files cleaned up successfully.');
-    } catch (cleanupErr) {
-      console.error('⚠️ [Upload] Error cleaning up temporary files:', cleanupErr);
-    }
+      console.log('🧹 [Upload BG] Original temp video cleaned up successfully.');
+    } catch (cleanupErr) {}
 
-    console.log(`✨ [Upload] Video successfully published in background! ID: ${newVideoId}`);
+    console.log(`✨ [Upload BG] Video successfully processed and published! ID: ${videoId}`);
 
   } catch (error) {
-    console.error('❌ [Upload] Critical error in background upload process:', error);
-    
-    // Asegurar limpieza
+    console.error(`❌ [Upload BG] Critical error processing video ${videoId}:`, error);
     try {
-      const vFile = reqFiles?.['video']?.[0];
-      if (vFile && fs.existsSync(vFile.path)) fs.unlinkSync(vFile.path);
-      const tFile = reqFiles?.['thumbnail']?.[0];
-      if (tFile && fs.existsSync(tFile.path)) fs.unlinkSync(tFile.path);
+      if (videoFile && fs.existsSync(videoFile.path)) fs.unlinkSync(videoFile.path);
+    } catch (_) {}
+    
+    // Marcar como fallido para que el frontend lo sepa
+    try {
+      await db.query(`UPDATE videos SET telegram_file_id = 'error' WHERE id = $1`, [videoId]);
     } catch (_) {}
   }
 }
 
 /**
  * POST /api/upload
- * Recibe archivo, extrae miniatura, sube a Telegram y guarda en base de datos.
- * AHORA EN SEGUNDO PLANO (Fire and Forget).
  */
 router.post('/', requireAuth, upload.fields([
   { name: 'video', maxCount: 1 },
   { name: 'thumbnail', maxCount: 1 }
-]), (req, res) => {
-  const videoFile = req.files?.['video']?.[0];
+]), async (req, res) => {
+  try {
+    const videoFile = req.files?.['video']?.[0];
+    const customThumbFile = req.files?.['thumbnail']?.[0];
 
-  if (!videoFile) {
-    return res.status(400).json({ error: 'No video file provided' });
+    if (!videoFile) {
+      return res.status(400).json({ error: 'No video file provided' });
+    }
+
+    const category = req.body.category || 'other';
+    const title = req.body.title || 'Untitled';
+    const description = req.body.description || '';
+    const privacy = req.body.privacy || 'public';
+    
+    const ownerId = req.user.id;
+    const author = req.body.author || req.user.user_metadata?.username
+      || req.user.user_metadata?.full_name
+      || req.user.email?.split('@')[0]
+      || 'Creador';
+
+    const inputPath = videoFile.path;
+    const uploadsDir = path.join(__dirname, '../uploads');
+    
+    // 1. Extraer duración real rápido
+    console.log(`⏱️ [Upload HTTP] Extracting real video duration...`);
+    const durationSec = await ffmpegService.getVideoDuration(inputPath);
+    
+    // 2. Extraer miniatura como Base64
+    let thumbnailBase64 = null;
+    if (customThumbFile) {
+      try {
+        const imageBuffer = fs.readFileSync(customThumbFile.path);
+        // Podríamos comprimir, pero asumimos que las subidas personalizadas son pequeñas (JPG/PNG web)
+        const mime = customThumbFile.mimetype || 'image/jpeg';
+        thumbnailBase64 = `data:${mime};base64,${imageBuffer.toString('base64')}`;
+        fs.unlinkSync(customThumbFile.path);
+        console.log(`✅ [Upload HTTP] Custom thumbnail encoded to base64.`);
+      } catch (err) {
+        console.error('⚠️ [Upload HTTP] Error con miniatura personalizada:', err);
+      }
+    } else {
+      try {
+        const tempThumbName = `thumb_${uuidv4()}.jpg`;
+        thumbnailBase64 = await ffmpegService.extractThumbnail(inputPath, uploadsDir, tempThumbName);
+        console.log(`✅ [Upload HTTP] Auto thumbnail extracted as base64.`);
+      } catch (err) {
+        console.error('⚠️ [Upload HTTP] Error extrayendo auto miniatura:', err);
+      }
+    }
+
+    const totalSizeMb = Math.round(videoFile.size / (1024 * 1024)) || 1;
+
+    // 3. Registrar el video en la Base de Datos como 'uploading'
+    console.log(`💾 [Upload HTTP] Inserting pending video into database...`);
+    const { rows } = await db.query(
+      `INSERT INTO videos (
+        title, description, author, category_type, privacy, 
+        telegram_file_id, telegram_message_id, thumbnail_key, 
+        size_mb, owner_id, duration_sec
+      ) 
+      VALUES ($1, $2, $3, $4, $5, 'uploading', 0, $6, $7, $8, $9) 
+      RETURNING id`,
+      [title, description, author, category, privacy, thumbnailBase64, totalSizeMb, ownerId, durationSec]
+    );
+    const newVideoId = rows[0].id;
+
+    // 4. Responder al cliente de inmediato
+    res.status(202).json({ 
+      message: 'Video upload started in background', 
+      videoId: newVideoId 
+    });
+
+    // 5. Lanzar el proceso asíncrono pesado (no bloquea el response)
+    processVideoInBackground(newVideoId, videoFile, title, privacy);
+
+  } catch (err) {
+    console.error('❌ [Upload HTTP] Error en petición POST:', err);
+    res.status(500).json({ error: 'Internal server error processing upload request' });
+    try {
+      const vFile = req.files?.['video']?.[0];
+      if (vFile && fs.existsSync(vFile.path)) fs.unlinkSync(vFile.path);
+      const tFile = req.files?.['thumbnail']?.[0];
+      if (tFile && fs.existsSync(tFile.path)) fs.unlinkSync(tFile.path);
+    } catch (_) {}
   }
-
-  // Responder Inmediatamente
-  res.status(202).json({ 
-    message: 'Video upload started in background. You can leave this page.', 
-    videoId: 'processing' // Para que el frontend no rompa si espera un ID
-  });
-
-  // Lanzar el proceso asíncrono sin bloquear
-  processVideoInBackground(req.files, req.body, req.user);
 });
 
 module.exports = router;

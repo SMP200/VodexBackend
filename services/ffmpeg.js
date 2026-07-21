@@ -24,19 +24,33 @@ function getVideoDuration(inputPath) {
 }
 
 /**
- * Extrae un thumbnail (miniatura) del vídeo
+ * Extrae un thumbnail (miniatura) del vídeo al 50% de la duración,
+ * lo lee como Base64 y elimina el archivo temporal.
  */
 function extractThumbnail(inputPath, outputDir, filename) {
   return new Promise((resolve, reject) => {
+    const outputPath = path.join(outputDir, filename);
     ffmpeg(inputPath)
       .screenshots({
-        timestamps: ['00:00:02.000'], // Captura a los 2 segundos
+        timestamps: ['50%'], // Captura a la mitad del vídeo
         filename: filename,
         folder: outputDir,
-        size: '320x180'
+        size: '480x270' // Resolución ligera y buena
       })
       .on('end', () => {
-        resolve(path.join(outputDir, filename));
+        try {
+          // Leer la imagen generada
+          const imageBuffer = fs.readFileSync(outputPath);
+          const base64Image = `data:image/jpeg;base64,${imageBuffer.toString('base64')}`;
+          
+          // Eliminar archivo temporal
+          fs.unlinkSync(outputPath);
+          
+          resolve(base64Image);
+        } catch (err) {
+          console.error('⚠️ [FFmpeg] Error leyendo miniatura generada:', err);
+          reject(err);
+        }
       })
       .on('error', (err) => {
         reject(err);

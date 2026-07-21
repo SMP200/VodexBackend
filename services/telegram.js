@@ -90,7 +90,7 @@ async function uploadToTelegram(filePath, filename) {
       file: toUpload,
       caption: filename,
       parseMode: "", // Desactiva el parseo de Markdown que causa ENTITY_BOUNDS_INVALID con nombres de archivo
-      workers: 2, // Aumentado a 2 para mayor velocidad (4 provocaba cuelgues y errores en la conexión)
+      workers: 8, // Aumentado a 8 para máxima velocidad de subida
     });
 
     console.log(`✅ [MTProto] Subida completada. Message ID: ${result.id}`);
