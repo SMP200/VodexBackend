@@ -5,7 +5,7 @@ const path = require('path');
 const axios = require('axios');
 const db = require('../db');
 const { generateR2SignedUrl } = require('../services/r2');
-const { optionalAuth } = require('../middleware/auth');
+const { optionalAuth, requireAuth } = require('../middleware/auth');
 const { cacheVideoInBackground } = require('../services/cacheManager');
 
 /**
@@ -45,6 +45,27 @@ router.get('/', optionalAuth, async (req, res) => {
       );
       rows = result.rows;
     }
+    res.json(rows);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/videos/my-pending
+ * Obtener vídeos del usuario que aún se están procesando
+ */
+router.get('/my-pending', requireAuth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows } = await db.query(
+      `SELECT id, title, telegram_file_id 
+       FROM videos 
+       WHERE owner_id = $1 
+         AND (telegram_file_id = 'uploading' OR telegram_file_id = 'error')`,
+      [userId]
+    );
     res.json(rows);
   } catch (error) {
     console.error(error);
