@@ -22,7 +22,23 @@ const storage = multer.diskStorage({
     cb(null, uuidv4() + path.extname(file.originalname));
   }
 });
-const upload = multer({ storage: storage });
+const upload = multer({ 
+  storage: storage,
+  fileFilter: (req, file, cb) => {
+    if (file.fieldname === 'thumbnail') {
+        if (file.mimetype.startsWith('image/')) cb(null, true);
+        else cb(new Error('La miniatura debe ser una imagen'), false);
+    } else if (file.fieldname === 'video') {
+        if (file.mimetype.startsWith('video/') || file.mimetype.startsWith('audio/')) {
+            cb(null, true);
+        } else {
+            cb(new Error('Solo se permiten archivos de vídeo o audio'), false);
+        }
+    } else {
+        cb(new Error('Campo no reconocido'), false);
+    }
+  }
+});
 
 // Límite de Telegram: 2GB por archivo
 const TELEGRAM_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB

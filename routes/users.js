@@ -76,7 +76,16 @@ const avatarStorage = multer.diskStorage({
     cb(null, uuidv4() + path.extname(file.originalname));
   }
 });
-const uploadAvatar = multer({ storage: avatarStorage });
+const uploadAvatar = multer({ 
+  storage: avatarStorage,
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype === 'image/png' || file.mimetype === 'image/jpeg' || file.mimetype === 'image/jpg') {
+      cb(null, true);
+    } else {
+      cb(new Error('Solo se permiten imágenes en formato PNG o JPG'), false);
+    }
+  }
+});
 
 /**
  * POST /users/update-profile
