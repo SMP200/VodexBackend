@@ -99,9 +99,9 @@ router.post('/update-profile', requireAuth, uploadAvatar.single('avatar'), async
     
     let avatarUrl = currentProfile.rows[0]?.avatar_url || '';
 
-    // 2. Si se subió un nuevo avatar
     if (req.file) {
-      avatarUrl = `http://localhost:3001/uploads/avatars/${req.file.filename}`;
+      const baseUrl = process.env.BACKEND_URL || (req.get('host').includes('localhost') ? 'http://' : 'https://') + req.get('host');
+      avatarUrl = `${baseUrl}/uploads/avatars/${req.file.filename}`;
     }
 
     // 3. Iniciar una transacción para asegurar consistencia

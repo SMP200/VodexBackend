@@ -37,8 +37,9 @@ if (isR2Configured) {
  */
 async function generateR2SignedUrl(key) {
   if (!isR2Configured) {
-    // 📂 Modo de desarrollo local: Retornar URL local del servidor Express
-    return `http://localhost:3001/hot-cache/${key}`;
+    // 📂 Modo de desarrollo local: Retornar URL base de la api
+    const baseUrl = process.env.BACKEND_URL || 'http://localhost:3001';
+    return `${baseUrl}/hot-cache/${key}`;
   }
 
   const command = new GetObjectCommand({
@@ -54,7 +55,8 @@ async function generateR2SignedUrl(key) {
  */
 async function generateR2UploadUrl(key) {
   if (!isR2Configured) {
-    return `http://localhost:3001/hot-cache/${key}`;
+    const baseUrl = process.env.BACKEND_URL || 'http://localhost:3001';
+    return `${baseUrl}/hot-cache/${key}`;
   }
 
   const command = new PutObjectCommand({

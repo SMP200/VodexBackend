@@ -19,7 +19,7 @@ const app = express();
 // En producción, sólo permite peticiones desde el frontend de Vercel.
 // Si no se configura FRONTEND_URL, acepta todo (desarrollo local).
 const corsOptions = {
-  origin: process.env.FRONTEND_URL || '*',
+  origin: process.env.FRONTEND_URL || 'https://vodexplatform.vercel.app',
   credentials: true,
 };
 app.use(cors(corsOptions));
